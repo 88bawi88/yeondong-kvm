@@ -310,7 +310,57 @@ class MainSide : Form
         if (remote != null || !subs.Any(s => s.Connected)) { SetRaw(false); return; }
         W.POINT p;
         if (!W.GetCursorPos(out p)) return;
-        SetRaw(NearTrigger(new Point(p.X, p.Y)));
+        var c = new Point(p.X, p.Y);
+        Watch(c);
+        SetRaw(watching || NearTrigger(c));
+    }
+
+    // ---------- 커서 튐 기록 ----------
+    // 커서가 갑자기 모니터 왼쪽 위 구석에 가 있으면, 5초 동안 원시 입력을 받아 어느 장치가 얼마나 밀었는지 로그에 남긴다.
+    // 원시 입력이 하나도 없는데 커서가 움직였으면 다른 프로그램이 커서를 옮긴 것이다. 장치 "없음"은 SendInput으로 넣은 입력이다.
+    class DevSum { public int N, X, Y, Max, Abs; }
+    readonly Dictionary<IntPtr, DevSum> devs = new Dictionary<IntPtr, DevSum>();
+    bool watching;
+    int watchAt;
+    Point seen, watchFrom, watchTo;
+
+    void Watch(Point c)
+    {
+        if (watching)
+        {
+            watchTo = c;
+            if (unchecked(Environment.TickCount - watchAt) > 5000) EndWatch("5초 지남");
+        }
+        else if (mons.Any(m => m.X == c.X && Math.Abs(m.Y - c.Y) <= 1) && Math.Abs(c.X - seen.X) + Math.Abs(c.Y - seen.Y) > 200)
+        {
+            watching = true;
+            watchAt = Environment.TickCount;
+            watchFrom = seen;
+            watchTo = c;
+            devs.Clear();
+        }
+        seen = c;
+    }
+
+    void EndWatch(string why)
+    {
+        if (!watching) return;
+        watching = false;
+        var t = "커서 튐 의심(" + why + "): " + watchFrom.X + "," + watchFrom.Y + " -> 구석 -> " + watchTo.X + "," + watchTo.Y + ", 앞 창 " + W.FrontProcess() +
+            ", 원시 입력 " + (devs.Count == 0 ? "없음" : string.Join(" / ", devs.Select(d => W.DeviceName(d.Key) + " " + d.Value.N + "번 합 " +
+            d.Value.X + "," + d.Value.Y + " 최대 " + d.Value.Max + " 절대좌표 " + d.Value.Abs + "번").ToArray()));
+        Log.Write(t);
+        Tell(t);
+    }
+
+    void AddRaw(IntPtr dev, int dx, int dy, bool abs)
+    {
+        DevSum d;
+        if (!devs.TryGetValue(dev, out d)) devs[dev] = d = new DevSum();
+        d.N++;
+        if (abs) { d.Abs++; return; }
+        d.X += dx; d.Y += dy;
+        d.Max = Math.Max(d.Max, Math.Max(Math.Abs(dx), Math.Abs(dy)));
     }
 
     void SetRaw(bool on)
@@ -354,8 +404,10 @@ class MainSide : Form
             if (W.GetRawInputData(hRaw, 0x10000003, buf, ref size, head) != size) return;
             if (Marshal.ReadInt32(buf) != 0) return;                       // 마우스가 아님
             int o = (int)head;
-            if ((Marshal.ReadInt16(buf, o) & 1) != 0) return;               // 절대 좌표 장치(원격 데스크톱 등)
+            bool abs = (Marshal.ReadInt16(buf, o) & 1) != 0;
             int dx = Marshal.ReadInt32(buf, o + 12), dy = Marshal.ReadInt32(buf, o + 16);
+            if (watching) AddRaw(Marshal.ReadIntPtr(buf, 8), dx, dy, abs);
+            if (abs) return;                                                // 절대 좌표 장치(원격 데스크톱 등)
             if (dx == 0 && dy == 0) return;
             W.POINT cp; W.GetCursorPos(out cp);
             var p = new Point(cp.X, cp.Y);
@@ -385,7 +437,12 @@ class MainSide : Form
     // jump면 서브 커서를 그 자리에 둔 채 넘어간다(단축키). 아니면 서브 화면의 side 변 frac 위치에 놓는다.
     void GoRemote(SubState s, byte side, float frac, Point from, bool jump = false)
     {
+        EndWatch("넘어감");
         SetRaw(false);
+        lock (moves) { moves.Clear(); spikes = 0; }
+        enterAt = Environment.TickCount;
+        byJump = jump;
+        bounced = false;
         remote = s;
         last = s;
         Busy = true;
@@ -431,10 +488,12 @@ class MainSide : Form
         hider.Hide();
         MicSend.Stop();
         if (s.Connected) s.Link.Send(Msg.Leave, null);
+        DumpMoves();
         // 모니터 밖 좌표면 가장 가까운 모니터 안으로 넣는다
         var mb = Screen.FromPoint(to).Bounds;
         to = new Point(Math.Max(mb.Left, Math.Min(mb.Right - 1, to.X)), Math.Max(mb.Top, Math.Min(mb.Bottom - 1, to.Y)));
         W.SetCursorPos(to.X, to.Y);
+        seen = to;
         Log.Write(s.M.Name + "에서 돌아옴");
         Tell("주 PC로 돌아감 (" + to.X + "," + to.Y + ")");
         UpdateTray();
@@ -444,6 +503,8 @@ class MainSide : Form
     void OnEdge(SubState s, byte side, float frac)
     {
         if (remote != s) return;
+        // 단축키로 막 넘어간 참이면 변에 닿아도 돌아오지 않는다(튄 이동 하나에 곧바로 되돌아오던 것을 막는다)
+        if (byJump && unchecked(Environment.TickCount - enterAt) < 300) { bounced = true; return; }
         var z = s.Zone;
         frac = Math.Max(0f, Math.Min(1f, frac));
         Point q;
@@ -457,6 +518,25 @@ class MainSide : Form
     }
 
     // ---------- 훅 (서브 PC에 있을 때만 걸려 있다. HookThread에서 불린다) ----------
+    const int Spike = 600;         // 마우스 이벤트 하나가 이보다 크게 움직이면 손이 아니라 튄 것으로 보고 버린다
+    readonly Queue<string> moves = new Queue<string>();   // 넘어간 뒤 첫 이동들(튐 원인 기록용)
+    int spikes, enterAt;
+    bool byJump, bounced;
+
+    // 넘어간 지 0.3초 안에 돌아왔거나(막은 것 포함) 튄 이동을 버린 적이 있으면 이동 기록을 남긴다.
+    void DumpMoves()
+    {
+        string t;
+        int ms = unchecked(Environment.TickCount - enterAt);
+        lock (moves)
+        {
+            if (ms >= 300 && spikes == 0 && !bounced) return;
+            t = "이동 기록: 머문 시간 " + ms + "ms, 버린 튐 " + spikes + "번" + (bounced ? ", 되돌아옴 막음" : "") + ", " + string.Join(" ", moves.ToArray());
+        }
+        Log.Write(t);
+        Tell(t);
+    }
+
     IntPtr MouseHook(int code, IntPtr wp, IntPtr lp)
     {
         var r = remote;
@@ -469,9 +549,21 @@ class MainSide : Form
         switch (msg)
         {
             case 0x200:
-                int dx = h.pt.X - park.X, dy = h.pt.Y - park.Y;
+                // 이동량은 지금 커서 자리에서 잰다. 다른 프로그램이 숨겨 둔 커서를 옮겨도 이동마다 그 차이가 더해지지 않게 한다.
+                W.POINT at;
+                if (!W.GetCursorPos(out at)) { at.X = park.X; at.Y = park.Y; }
+                int dx = h.pt.X - at.X, dy = h.pt.Y - at.Y;
                 if (dx != 0 || dy != 0)
                 {
+                    bool spike = Math.Abs(dx) > Spike || Math.Abs(dy) > Spike;
+                    int since = unchecked(Environment.TickCount - enterAt);
+                    if (spike || since < 300)
+                        lock (moves)
+                        {
+                            if (spike) spikes++;
+                            if (moves.Count < 60) moves.Enqueue(since + ":" + dx + "," + dy + (spike ? "!" : "") + (at.X != park.X || at.Y != park.Y ? "@" + at.X + "," + at.Y : ""));
+                        }
+                    if (spike) break;
                     var b = new byte[8];
                     BitConverter.GetBytes(dx).CopyTo(b, 0);
                     BitConverter.GetBytes(dy).CopyTo(b, 4);
@@ -694,6 +786,28 @@ static class W
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool GetClipCursor(out RECT r);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetRawInputDeviceInfo(IntPtr dev, uint cmd, StringBuilder data, ref uint size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+    public static string DeviceName(IntPtr dev)
+    {
+        if (dev == IntPtr.Zero) return "장치 없음";
+        uint n = 512;
+        var b = new StringBuilder(512);
+        return GetRawInputDeviceInfo(dev, 0x20000007, b, ref n) == uint.MaxValue ? "모르는 장치" : b.ToString();   // RIDI_DEVICENAME
+    }
+
+    public static string FrontProcess()
+    {
+        try
+        {
+            uint pid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) return p.ProcessName;
+        }
+        catch { return "모름"; }
+    }
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] d, uint n, uint size);
     [DllImport("user32.dll")] public static extern uint GetRawInputData(IntPtr h, uint cmd, IntPtr data, ref uint size, uint headSize);
